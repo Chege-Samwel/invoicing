@@ -132,7 +132,6 @@ class NewInvoiceModel extends CI_Model
         $have_maturity_date = isset($post['have_maturity_date']) ? 1 : 0;
         $no_vat = isset($post['no_vat']) ? 1 : 0;
         $composedFrom = isset($post['userInfo']['employee']) ? $post['userInfo']['employee']['name'] : $post['userInfo']['user']['name'];
-        $schiffer = isset($post['userInfo']['employee']) ? $post['userInfo']['employee']['schiffer'] : $post['userInfo']['user']['schiffer'];
         $insertArray = array(
             'for_user' => USER_ID,
             'for_company' => SELECTED_COMPANY_ID,
@@ -161,26 +160,79 @@ class NewInvoiceModel extends CI_Model
             'no_vat_reason' => htmlspecialchars(trim($post['no_vat_reason'])),
             'final_total' => htmlspecialchars(trim($post['final_total'])),
             'composed' => htmlspecialchars(trim($composedFrom)),
-            'schiffer' => htmlspecialchars(trim($schiffer)),
+            // `schiffer` is NOT NULL without a default on an unmodified schema
+            // and is no longer set from anywhere. Writing '' keeps the insert
+            // valid under STRICT_TRANS_TABLES without carrying the label into
+            // any document; nothing reads the column any more.
+            'schiffer' => '',
             'created' => time(),
+            // These legacy columns have no default in the original schema.
+            // Strict MySQL/TiDB rejects an INSERT that omits them.
+            'date_received' => 0,
+            'return_reason' => '',
             'uniqid' => USER_ID . 'u' . uniqid()
         );
-        $this->db->trans_begin();
-        if (!$this->db->insert('invoices', $insertArray)) {
-            log_message('error', print_r($this->db->error(), true));
+        function_exists('adomin_trace') && adomin_trace('invoice: begin save');
+        if (!$this->db->trans_begin()) {
+            $this->invoiceWriteFailure('begin');
+            show_error(lang('database_error'));
+            return;
         }
-        $insertId = $this->db->insert_id();
-        $this->setInvoiceTranslation($insertId, $post['invoice_translation']);
-        $this->setInvoiceItems($insertId, $post);
-        $this->setInvoiceClient($insertId, $post);
-        $this->setInvoiceFirm($insertId, $post);
-        $this->removeInvoiceNumberFromPlans(); // decrement invoices number from plans
-        if ($this->db->trans_status() === FALSE) {
+        if (!$this->db->insert('invoices', $insertArray)) {
+            $this->invoiceWriteFailure('invoice');
             $this->db->trans_rollback();
             show_error(lang('database_error'));
-        } else {
-            $this->db->trans_commit();
+            return;
         }
+        $insertId = $this->db->insert_id();
+        function_exists('adomin_trace') && adomin_trace('invoice: row saved');
+        $this->setInvoiceTranslation($insertId, $post['invoice_translation']);
+        $this->checkInvoiceWrite('translation');
+        $this->setInvoiceItems($insertId, $post);
+        $this->checkInvoiceWrite('items');
+        $this->setInvoiceClient($insertId, $post);
+        $this->checkInvoiceWrite('client');
+        $this->setInvoiceFirm($insertId, $post);
+        $this->checkInvoiceWrite('firm');
+        // Allowances are counted from invoices by AdominEntitlements. Do not
+        // decrement the obsolete firms_plans countdown (or depend on UPDATE
+        // ORDER BY/LIMIT support in the database) inside this transaction.
+        /*
+         * The first line of the action history. Until now the history only
+         * began at the first change made to an invoice, so a document that had
+         * just been issued showed no history at all - the one moment its record
+         * most needs to start.
+         */
+        $this->logInvoiceAction($insertId, $insertArray['status'], 'Created as ' . $post['inv_number'] . ' by ' . $composedFrom);
+        $this->checkInvoiceWrite('history');
+        if (!$this->db->trans_commit()) {
+            $this->invoiceWriteFailure('commit');
+            $this->db->trans_rollback();
+            show_error(lang('database_error'));
+            return;
+        }
+        function_exists('adomin_trace') && adomin_trace('invoice: committed');
+    }
+
+    /** Log a stage and numeric database code only, never invoice values or SQL. */
+    private function invoiceWriteFailure($stage)
+    {
+        $error = $this->db->error();
+        $code = isset($error['code']) ? (int) $error['code'] : 0;
+        function_exists('adomin_trace') && adomin_trace('invoice: save failed', array('stage' => $stage, 'db_code' => $code));
+        error_log('Adomin invoice save failed: stage=' . $stage . ' db_code=' . $code);
+    }
+
+    /** Stop at the first failed snapshot so a partial invoice is never committed. */
+    private function checkInvoiceWrite($stage)
+    {
+        if ($this->db->trans_status() === FALSE) {
+            $this->invoiceWriteFailure($stage);
+            $this->db->trans_rollback();
+            show_error(lang('database_error'));
+            return;
+        }
+        function_exists('adomin_trace') && adomin_trace('invoice: ' . $stage . ' saved');
     }
 
     public function updateInvoice($post)
@@ -211,7 +263,7 @@ class NewInvoiceModel extends CI_Model
             'no_vat' => $no_vat,
             'no_vat_reason' => htmlspecialchars($post['no_vat_reason']),
             'composed' => htmlspecialchars($post['composed']),
-            'schiffer' => htmlspecialchars($post['schiffer']),
+            'schiffer' => '',
             'final_total' => htmlspecialchars($post['final_total'])
         );
         $this->db->trans_begin();
@@ -226,6 +278,7 @@ class NewInvoiceModel extends CI_Model
         if (isset($post['show_translations_firms'])) {
             $this->updateInvoiceFirm($post['editId'], $post);
         }
+        $this->logInvoiceAction($post['editId'], 'edited', 'Updated ' . $post['inv_number']);
         if ($this->db->trans_status() === FALSE) {
             $this->db->trans_rollback();
             show_error(lang('database_error'));
@@ -236,12 +289,46 @@ class NewInvoiceModel extends CI_Model
 
     private function setInvoiceFirm($invoiceId, $post)
     {
-        $this->db->where('firms_translations.id', $post['invoice_firm_translation']);
-        $this->db->where('firms_users.for_user', USER_ID);
-        $this->db->where('firms_users.id', SELECTED_COMPANY_ID);
-        $this->db->join('firms_translations', 'firms_translations.for_firm = firms_users.id');
-        $result = $this->db->get('firms_users');
-        $firm = $result->row_array();
+        // A translation belongs to a firm. The old condition named only
+        // `firms_translations.for_firm`, which CI compiled as USING (...), not
+        // an ON comparison, and the database rejected it before the snapshot.
+        // Prefer the requested translation, then this firm's default or first
+        // available translation. The company row itself contains tax fields,
+        // not the name/address, so it cannot replace a missing translation.
+        $firm = NULL;
+        foreach (array('selected', 'default', 'any') as $choice) {
+            $this->db->select('firms_users.bulstat, firms_users.is_vat_registered, firms_users.vat_number, firms_users.default_currency, firms_translations.name, firms_translations.address, firms_translations.city, firms_translations.mol, firms_translations.image');
+            $this->db->where('firms_users.for_user', USER_ID);
+            $this->db->where('firms_users.id', SELECTED_COMPANY_ID);
+            if ($choice === 'selected') {
+                $this->db->where('firms_translations.id', isset($post['invoice_firm_translation']) ? $post['invoice_firm_translation'] : 0);
+            } elseif ($choice === 'default') {
+                $this->db->where('firms_translations.is_default', 1);
+            } else {
+                $this->db->where('firms_translations.id IS NOT NULL', NULL, FALSE);
+            }
+            $this->db->join('firms_translations', 'firms_translations.for_firm = firms_users.id', 'left');
+            $this->db->order_by('firms_translations.id', 'ASC');
+            $this->db->limit(1);
+            $result = $this->db->get('firms_users');
+            if ($result === FALSE) {
+                $this->invoiceWriteFailure('firm lookup');
+                $this->db->trans_rollback();
+                show_error(lang('database_error'));
+                return;
+            }
+            $firm = $result->row_array();
+            if (!empty($firm)) {
+                break;
+            }
+        }
+        if (empty($firm)) {
+            function_exists('adomin_trace') && adomin_trace('invoice: firm missing');
+            error_log('Adomin invoice save failed: stage=firm missing; invoice would carry no sender');
+            $this->db->trans_rollback();
+            show_error(lang('database_error'));
+            return;
+        }
 
         $insertArray = array(
             'for_invoice' => $invoiceId,
@@ -257,7 +344,8 @@ class NewInvoiceModel extends CI_Model
             'image' => $firm['image'] == null ? '' : $firm['image']
         );
         if (!$this->db->insert('invoices_firms', $insertArray)) {
-            log_message('error', print_r($this->db->error(), true));
+            $this->invoiceWriteFailure('firm');
+            return;
         }
     }
 
@@ -421,7 +509,8 @@ class NewInvoiceModel extends CI_Model
             'recipient_name' => htmlspecialchars(trim($post['recipient_name'])),
         );
         if (!$this->db->insert('invoices_clients', $insertArray)) {
-            log_message('error', print_r($this->db->error(), true));
+            $this->invoiceWriteFailure('client');
+            return;
         }
         /*
          * If client is not selected from list
@@ -450,7 +539,8 @@ class NewInvoiceModel extends CI_Model
                 'position' => $position
             );
             if (!$this->db->insert('invoices_items', $arrItem)) {
-                log_message('error', print_r($this->db->error(), true));
+                $this->invoiceWriteFailure('items');
+                return;
             }
             /*
              * If item is not selected from list
@@ -480,7 +570,8 @@ class NewInvoiceModel extends CI_Model
         $translate['for_invoice'] = $invoiceId;
         $translate['for_user'] = USER_ID;
         if (!$this->db->insert('invoices_translations', $translate)) {
-            log_message('error', print_r($this->db->error(), true));
+            $this->invoiceWriteFailure('translation');
+            return;
         }
     }
 
@@ -510,7 +601,9 @@ class NewInvoiceModel extends CI_Model
             }
         } else {
             if (!$this->db->insert('clients', $insertArray)) {
+                $this->invoiceWriteFailure('client catalog');
                 log_message('error', print_r($this->db->error(), true));
+                $this->db->trans_rollback();
                 show_error(lang('database_error'));
             }
             return $this->db->insert_id();
@@ -520,7 +613,9 @@ class NewInvoiceModel extends CI_Model
     public function setItemFromInvoice($arrItem)
     {
         if (!$this->db->insert('items', $arrItem)) {
+            $this->invoiceWriteFailure('item catalog');
             log_message('error', print_r($this->db->error(), true));
+            $this->db->trans_rollback();
             show_error(lang('database_error'));
         }
     }
@@ -538,6 +633,43 @@ class NewInvoiceModel extends CI_Model
             $result = $this->db->get('items');
         }
         return $result->result_array();
+    }
+
+    /**
+     * Item names that match what is being typed, for the suggestion list under
+     * the item-name field.
+     *
+     * The list is the company's own items - the ones seeded from its industry
+     * at registration and whatever it has added or kept since - so a suggestion
+     * is always something that can legitimately be billed, with the unit and
+     * price already known. Deleted starters therefore stop suggesting too,
+     * which is the whole point of seeding a copy rather than syncing.
+     *
+     * @param  string $term
+     * @param  int    $limit
+     * @return array
+     */
+    public function suggestItems($term, $limit = 8)
+    {
+        $term = trim((string) $term);
+        if ($term === '') {
+            return array();
+        }
+
+        $this->db->select('id, name, quantity_type, single_price, currency');
+        $this->db->where('for_user', USER_ID);
+        $this->db->where('for_company', SELECTED_COMPANY_ID);
+        /*
+         * Anchored on the start of the name rather than anywhere in it: typing
+         * "re" should offer "Repair and maintenance", not every item whose name
+         * happens to contain those two letters somewhere in the middle. The
+         * escape keeps a typed % or _ from turning into a wildcard.
+         */
+        $this->db->like('name', $this->db->escape_like_str($term), 'after');
+        $this->db->order_by('name', 'ASC');
+        $this->db->limit(max(1, (int) $limit));
+
+        return $this->db->get('items')->result_array();
     }
 
     public function getInvoiceByNumber($invType, $invId)
@@ -568,8 +700,40 @@ class NewInvoiceModel extends CI_Model
 
         $result = $this->db->where('for_invoice', $arr['id'])->get('invoices_translations');
         $translation = $result->row_array();
-        $arr['translation'] = $translation;
+        // the stored labels predate the renames; normalise on the way out so
+        // an invoice issued last year prints "KRA PIN", not "Bulstat"
+        $arr['translation'] = function_exists('adomin_normalise_labels')
+            ? adomin_normalise_labels($translation)
+            : $translation;
         return $arr;
+    }
+
+    /**
+     * One line of an invoice's history.
+     *
+     * Anyone who can edit the document can already see it, so the log is not a
+     * permission boundary; it is the record of what happened to a document that
+     * leaves the building. No INSERT DELAYED: on a transactional path a delayed
+     * write can be lost, and a history with holes is worse than none.
+     *
+     * @param int    $invoiceId
+     * @param string $action  a key present in the language files (status_*)
+     * @param string $info
+     */
+    public function logInvoiceAction($invoiceId, $action, $info = '')
+    {
+        $invoiceId = (int) $invoiceId;
+        if ($invoiceId <= 0) {
+            return;
+        }
+        $this->db->insert('invoices_logs', array(
+            'invoice_id' => $invoiceId,
+            'action' => (string) $action,
+            'info' => function_exists('mb_substr')
+                ? mb_substr((string) $info, 0, 500, 'UTF-8')
+                : substr((string) $info, 0, 500),
+            'time' => time(),
+        ));
     }
 
     public function getActionHistory($invoiceId)
@@ -578,6 +742,88 @@ class NewInvoiceModel extends CI_Model
         $this->db->order_by('id', 'desc');
         $result = $this->db->get('invoices_logs');
         return $result->result_array();
+    }
+
+    /**
+     * Minimal invoice row used by the "send via link" modal.
+     *
+     * @param int $id
+     * @return array
+     */
+    public function getInvoiceForShare($id)
+    {
+        $this->db->select('invoices.id, invoices.inv_number, invoices.inv_type, invoices.uniqid, invoices.final_total, invoices.inv_currency, invoices.payment_status, invoices_clients.client_name, invoices_firms.name as firm_name');
+        $this->db->join('invoices_clients', 'invoices_clients.for_invoice = invoices.id', 'left');
+        $this->db->join('invoices_firms', 'invoices_firms.for_invoice = invoices.id', 'left');
+        $this->db->where('invoices.id', $id);
+        $this->db->where('invoices.for_user', USER_ID);
+        $this->db->where('invoices.is_deleted', 0);
+        $this->db->limit(1);
+        $row = $this->db->get('invoices')->row_array();
+        if ($row) {
+            $row['firm'] = array('name' => $row['firm_name']);
+        }
+        return $row;
+    }
+
+    /**
+     * The public link token of an invoice. Rows created before tokens were
+     * used (or restored rows) get one on first share.
+     *
+     * @param int    $invoiceId
+     * @param string $current
+     * @return string
+     */
+    public function ensureShareToken($invoiceId, $current = '')
+    {
+        if (!empty($current)) {
+            return $current;
+        }
+        $token = USER_ID . 'u' . uniqid();
+        $this->db->where('id', $invoiceId);
+        $this->db->where('for_user', USER_ID);
+        if (!$this->db->update('invoices', array('uniqid' => $token))) {
+            log_message('error', 'NewInvoiceModel: could not set share token for invoice ' . $invoiceId);
+            return '';
+        }
+        return $token;
+    }
+
+    /**
+     * Rotate the public token of an invoice: every link sent before this
+     * call stops working (404), a fresh one is created on next share.
+     *
+     * @param int $invoiceId
+     * @return bool
+     */
+    public function revokeShareToken($invoiceId)
+    {
+        /*
+         * One mint, one shape.
+         *
+         * Revoke and "regenerate" are the same act: replace the token, which
+         * kills every URL already sent and leaves a fresh one for the next Copy
+         * link. That only holds if the replacement is a token the public page
+         * can parse - `USER_ID . 'u' . uniqid()`, the same string an invoice is
+         * created with. Anything else and "revoke" would delete the link
+         * permanently: the next Copy link would hand out a URL that 404s.
+         *
+         * The value is built once and checked before it is written, so a future
+         * change to the shape cannot quietly break the pages that parse it.
+         */
+        $token = USER_ID . 'u' . uniqid();
+        if (function_exists('adomin_share_token_is_wellformed') && !adomin_share_token_is_wellformed($token)) {
+            log_message('error', 'NewInvoiceModel: refusing to write a share token the public page cannot parse: ' . $token);
+            return FALSE;
+        }
+
+        $this->db->where('id', $invoiceId);
+        $this->db->where('for_user', USER_ID);
+        if (!$this->db->update('invoices', array('uniqid' => $token))) {
+            log_message('error', 'NewInvoiceModel: could not rotate share token for invoice ' . $invoiceId);
+            return FALSE;
+        }
+        return TRUE;
     }
 
 }
